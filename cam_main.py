@@ -90,15 +90,16 @@ poll_session = requests.Session()
 # ---------------------------
 servo_lock = threading.Lock()
 try:
-    rasp_servokit = ServoKit(2) if ServoKit else None
+    # Center file lives in the parent dir so a saved center survives the self-update's fresh clone.
+    rasp_servokit = ServoKit(2, os.path.join(version_manager.parent_dir(), ".servo_center.json")) if ServoKit else None
 except ServoUnavailableError as ex:
     rasp_servokit = None
     logger.info("Servo unavailable: %s", ex)
 except Exception:
     rasp_servokit = None
     logger.exception("Servo initialization failed")
-PAN_ANGLE = ServoKit.default_up_down if ServoKit else 0
-TILT_ANGLE = ServoKit.default_left_right if ServoKit else 0
+PAN_ANGLE = rasp_servokit.center[0] if rasp_servokit else 0
+TILT_ANGLE = rasp_servokit.center[1] if rasp_servokit else 0
 
 def build_session():
     global DEVICE_KEY
@@ -155,31 +156,43 @@ def move_servo(label, port, delta):
     except Exception:
         logger.exception("Servo move failed. label=%s port=%s delta=%s", label, port, delta)
 
+# The SG90 pair fitted 2026-12-16 is mounted mirrored: these signs make each button move the picture its own way.
 def move_left():
-    move_servo("LEFT", 1, -5)
+    move_servo("LEFT", 1, 5)
 
 def move_right():
-    move_servo("RIGHT", 1, 5)
+    move_servo("RIGHT", 1, -5)
 
 def move_up():
-    move_servo("UP", 0, 5)
+    move_servo("UP", 0, -5)
 
 def move_down():
-    move_servo("DOWN", 0, -5)
+    move_servo("DOWN", 0, 5)
 
 def reset_servos():
     global PAN_ANGLE, TILT_ANGLE
     if rasp_servokit is None:
-        logger.info("Manual: Reset servos ignored. Servo unavailable.")
+        logger.info("Manual: Center ignored. Servo unavailable.")
         return
     try:
-        logger.info("Manual: Reset servos.")
+        logger.info("Manual: Move to center.")
         with servo_lock:
             rasp_servokit.resetAll()
             PAN_ANGLE = rasp_servokit.getAngle(0) or PAN_ANGLE
             TILT_ANGLE = rasp_servokit.getAngle(1) or TILT_ANGLE
     except Exception:
-        logger.exception("Servo reset failed")
+        logger.exception("Servo center failed")
+
+def set_center():
+    if rasp_servokit is None:
+        logger.info("Manual: Set center ignored. Servo unavailable.")
+        return
+    try:
+        with servo_lock:
+            rasp_servokit.saveCenter({0: PAN_ANGLE, 1: TILT_ANGLE})
+        logger.info("Manual: Center saved. pan=%s tilt=%s", rasp_servokit.center[0], rasp_servokit.center[1])
+    except Exception:
+        logger.exception("Servo set center failed")
 
 def toggle_stream():
     global stream_enabled
@@ -272,6 +285,7 @@ def execute_command(command):
         "s": move_down,
         "d": move_right,
         "r": reset_servos,
+        "c": set_center,
         "1": toggle_stream,
         "2": toggle_tracking,
         "3": toggle_manual_control,
@@ -299,6 +313,8 @@ def execute_command(command):
         "color_center_down": lambda: adjust_color_center(-2),
         "tolerance_up": bump_tolerance,
         "reset": reset_servos,
+        "center": reset_servos,
+        "set_center": set_center,
         "snap": take_still,
         "reboot": reboot_device,
     }
