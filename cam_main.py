@@ -97,8 +97,8 @@ except ServoUnavailableError as ex:
 except Exception:
     rasp_servokit = None
     logger.exception("Servo initialization failed")
-PAN_ANGLE = 0
-TILT_ANGLE = 0
+PAN_ANGLE = ServoKit.default_up_down if ServoKit else 0
+TILT_ANGLE = ServoKit.default_left_right if ServoKit else 0
 
 def build_session():
     global DEVICE_KEY
@@ -143,7 +143,9 @@ def move_servo(label, port, delta):
             current_angle = rasp_servokit.getAngle(port)
             new_angle = (fallback if current_angle is None else current_angle) + delta
             rasp_servokit.setAngle(port, new_angle)
-            new_angle = rasp_servokit.getAngle(port) or new_angle
+            commanded_angle = rasp_servokit.getAngle(port)
+            if commanded_angle is not None:
+                new_angle = commanded_angle
         if port == 0:
             PAN_ANGLE = new_angle
             logger.debug("%s pan=%s", label, PAN_ANGLE)
@@ -621,8 +623,6 @@ def main():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     upload_session = build_session()
     poll_session = build_session()
-    if rasp_servokit is not None:
-        reset_servos()
     targets = {
         "FrameUpload": frame_upload_process,
         "FrameCapture": frame_capture_process,

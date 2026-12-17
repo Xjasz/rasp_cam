@@ -12,11 +12,12 @@ class ServoKit(object):
         except Exception as ex:
             raise ServoUnavailableError("adafruit_servokit is not installed or cannot be imported") from ex
         try:
-            self.kit = AdafruitServoKit(channels=16)
+            self.kit = AdafruitServoKit(channels=16, frequency=50)
         except Exception as ex:
             raise ServoUnavailableError("Servo controller was not detected or could not be initialized") from ex
         self.num_ports = num_ports
-        self.resetAll()
+        for port in range(min(self.num_ports, 2)):
+            self.kit.servo[port].set_pulse_width_range(1000, 2000)
         print("Initializing complete.")
 
     def _validate_port(self, port):
