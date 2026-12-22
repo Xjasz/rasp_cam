@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 import signal
 import subprocess
@@ -39,12 +40,28 @@ UPLOAD_PICTURE_URL = f"{SERVER_BASE_URL}/upload_picture"
 UPLOAD_TIMELINE24_URL = f"{SERVER_BASE_URL}/upload_timeline24"
 
 
+VIEWER_FPS = 12
+IDLE_FPS = 2
+JPEG_QUALITY = 80
+CAMERA_BUFFERS = 4 # A frame rate change waits for the queued buffers, so fewer buffers wake the stream faster.
+FRESH_FRAME_TIMEOUT_SECONDS = 10
+CAMERA_STALL_SECONDS = 60
+VIEWER_STALE_SECONDS = 20
+POLL_INTERVAL_MAX_SECONDS = 5 # Commands older than 5 seconds are dropped, so polls never sit further apart.
+POLL_RETRY_MAX_SECONDS = 8
+POLL_REFUSED_RETRY_MAX_SECONDS = 300
+UPDATE_PROOF_SECONDS = 600
+
 stream_enabled = True
 viewer_active = False
+timeline_enabled = True
+update_running = False
+poll_interval = 1.0
 last_command_id = 0
 last_transient_seq = 0
 poll_failures = 0
-last_poll_ok = time.time()
+last_poll_ok = time.monotonic()
+last_capture_ok = time.monotonic()
 
 manual_control_enabled = True
 opencv_tracking_enabled = False
@@ -69,16 +86,20 @@ color_finder.enable_tolerance(True)
 # Initialize Frame Lock
 # ---------------------------
 shutdown_event = threading.Event()
-frame_lock = threading.Lock()
+server_reached = threading.Event()
+camera_working = threading.Event()
+frame_ready = threading.Condition()
 latest_jpeg = None
 latest_frame_id = 0
+stills_waiting = 0
 # ---------------------------
 # Initialize Camera
 # ---------------------------
 picam2 = Picamera2()
-config = picam2.create_video_configuration(main={"format": "RGB888", "size": (1280, 1024)})
+config = picam2.create_video_configuration(main={"format": "RGB888", "size": (1280, 1024)}, buffer_count=CAMERA_BUFFERS)
 picam2.configure(config)
-picam2.set_controls({"FrameRate": 60})
+picam2.set_controls({"FrameRate": VIEWER_FPS})
+camera_fps = VIEWER_FPS
 picam2.start()
 # ---------------------------
 # Initialize Sessions
@@ -397,26 +418,38 @@ def attempt_restart_wifi(retries):
     else:
         logger.critical("All WiFi restart attempts failed; reboot on cooldown -- retrying next cycle")
 
+def back_off(max_seconds):
+    global poll_failures
+    poll_failures = min(poll_failures + 1, 9)
+    # The random spread keeps cameras from all coming back at the same moment after a server outage.
+    time.sleep(min(max_seconds, 2 ** poll_failures) * random.uniform(0.75, 1.25))
+
+def run_update(payload_url):
+    global update_running
+    update_running = True
+    try:
+        handle_update_command(payload_url)
+    finally:
+        update_running = False
+
 def poll_event():
-    global last_command_id, last_transient_seq, viewer_active, poll_failures, last_poll_ok
+    global last_command_id, last_transient_seq, viewer_active, timeline_enabled, poll_interval, poll_failures, last_poll_ok
     try:
         response = poll_session.get(POLL_EVENT_URL,params={"since": last_transient_seq, "_": str(int(time.time() * 1000))},timeout=(3, 5))
-        if response.status_code >= 500:
-            logger.error(f"poll_event server error: status={response.status_code}, body={response.text[:500]}")
-            poll_failures = min(poll_failures + 1, 6)
-            time.sleep(min(8, 2 ** poll_failures))
-            return
         response.raise_for_status()
         data = response.json()
         poll_failures = 0
-        last_poll_ok = time.time()
+        last_poll_ok = time.monotonic()
+        server_reached.set()
         viewer_active = bool(data.get("viewer_active", False))
+        timeline_enabled = bool(data.get("timeline_enabled", True))
+        poll_interval = min(POLL_INTERVAL_MAX_SECONDS, max(1.0, int(data.get("poll_after_ms", 1000)) / 1000))
         command_id = int(data.get("command_id", 0))
         command = data.get("command", "none")
         if command_id > last_command_id:
             last_command_id = command_id
             if command == "update":
-                handle_update_command(data.get("payload_url", ""))
+                run_update(data.get("payload_url", ""))
             elif command != "none":
                 execute_command(command)
 
@@ -427,32 +460,50 @@ def poll_event():
             if seq <= last_transient_seq:
                 continue
             last_transient_seq = seq
+            cmd = entry.get("cmd", "")
             ts = int(entry.get("ts", 0))
             if ts and now - ts > 5:
+                logger.warning("Command %s ignored: %ds old. If this repeats, check the Pi clock.", cmd, now - ts)
                 continue
-            cmd = entry.get("cmd", "")
             if cmd:
                 execute_command(cmd)
     except requests.exceptions.JSONDecodeError as ex:
         logger.error(f"poll_event invalid json: {ex}")
-        poll_failures = min(poll_failures + 1, 6)
-        time.sleep(min(8, 2 ** poll_failures))
+        back_off(POLL_RETRY_MAX_SECONDS)
     except requests.exceptions.HTTPError as ex:
-        response = ex.response
-        body = response.text[:500] if response is not None else ""
-        status = response.status_code if response is not None else "unknown"
-        logger.error(f"poll_event http error: status={status}, body={body}")
-        poll_failures = min(poll_failures + 1, 6)
-        time.sleep(min(8, 2 ** poll_failures))
+        status = ex.response.status_code
+        logger.error(f"poll_event http error: status={status}, body={ex.response.text[:500]}")
+        # Only the server's own "forbidden" means a refused key; any other 403 (a firewall) can clear at any moment.
+        key_refused = status == 403 and '"forbidden"' in ex.response.text
+        back_off(POLL_REFUSED_RETRY_MAX_SECONDS if key_refused else POLL_RETRY_MAX_SECONDS)
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as ex:
         logger.warning(f"poll_event network error: {ex}")
         reset_poll_session()
-        poll_failures = min(poll_failures + 1, 6)
-        time.sleep(min(8, 2 ** poll_failures))
+        back_off(POLL_RETRY_MAX_SECONDS)
     except Exception as ex:
         logger.error(f"poll_event unexpected error: {ex}", exc_info=True)
-        poll_failures = min(poll_failures + 1, 6)
-        time.sleep(min(8, 2 ** poll_failures))
+        back_off(POLL_RETRY_MAX_SECONDS)
+
+# Without a recent good poll the last answer is not trusted, so the Pi stops streaming when it cannot reach the server.
+def viewer_watching():
+    return stream_enabled and viewer_active and time.monotonic() - last_poll_ok < VIEWER_STALE_SECONDS
+
+# Asks the capture thread to encode the newest frame; None when the camera gives none in time.
+def fresh_jpeg():
+    global stills_waiting
+    with frame_ready:
+        start_id = latest_frame_id
+        stills_waiting += 1
+        try:
+            arrived = frame_ready.wait_for(lambda: latest_frame_id > start_id, timeout=FRESH_FRAME_TIMEOUT_SECONDS)
+            return latest_jpeg if arrived else None
+        finally:
+            stills_waiting -= 1
+
+# Its own connection: the timeline and picture threads never share the live stream's session.
+def post_image(url, jpeg_bytes):
+    with build_session() as session:
+        return session.post(url=url,data=jpeg_bytes,headers={"Content-Type": "image/jpeg"},timeout=(3, 10))
 
 def upload_frame_event(jpeg_bytes, frame_id, enabled, pan, tilt):
     try:
@@ -470,14 +521,13 @@ def upload_frame_event(jpeg_bytes, frame_id, enabled, pan, tilt):
         time.sleep(1)
         return False
 
+def next_timeline_wait():
+    # Uploads spread over a few minutes so cameras do not all post at the top of the hour.
+    return seconds_to_next_hour() + random.randint(30, 300)
+
 def upload_timeline24_event(jpeg_bytes):
     try:
-        response = upload_session.post(
-            url=UPLOAD_TIMELINE24_URL,
-            data=jpeg_bytes,
-            headers={"Content-Type": "image/jpeg"},
-            timeout=(3, 10),
-        )
+        response = post_image(UPLOAD_TIMELINE24_URL, jpeg_bytes)
         if response.status_code == 429:
             try:
                 retry_after = int((response.json() or {}).get("retry_after", 60))
@@ -487,10 +537,10 @@ def upload_timeline24_event(jpeg_bytes):
             return max(retry_after, 60)
         if response.status_code == 403:
             logger.info(f"timeline24 disabled by server: {response.text[:200]}")
-            return seconds_to_next_hour() + 30
+            return next_timeline_wait()
         response.raise_for_status()
         logger.info(f"timeline24 uploaded: {response.text[:200]}")
-        return seconds_to_next_hour() + 30
+        return next_timeline_wait()
     except Exception as ex:
         logger.error(f"upload_timeline24 error: {ex}")
         return 120
@@ -499,29 +549,28 @@ def timeline_upload_process():
     logger.info("Starting timeline_upload_process")
     wait = 30
     while not shutdown_event.wait(wait):
-        if not stream_enabled:
+        if not stream_enabled or not timeline_enabled:
             wait = 60
             continue
-        with frame_lock:
-            jpeg_bytes = latest_jpeg
+        jpeg_bytes = fresh_jpeg()
         if jpeg_bytes is None:
-            wait = 60
+            logger.error("timeline24 skipped: the camera gave no new frame")
+            wait = 120
             continue
-        wait = max(60, upload_timeline24_event(jpeg_bytes))
+        wait = upload_timeline24_event(jpeg_bytes)
     logger.info("timeline_upload_process exiting")
 
 def take_still():
     logger.info("take_still requested")
-    if not viewer_active:
-        logger.warning("take_still: no active viewer, skipping")
+    if not viewer_watching():
+        logger.warning("take_still: no active viewer or the feed is off, skipping")
         return
-    with frame_lock:
-        jpeg_bytes = latest_jpeg
+    jpeg_bytes = fresh_jpeg()
     if jpeg_bytes is None:
-        logger.warning("take_still: no frame available yet")
+        logger.error("take_still: the camera gave no new frame")
         return
     try:
-        response = upload_session.post(url=UPLOAD_PICTURE_URL,data=jpeg_bytes,headers={"Content-Type": "image/jpeg"},timeout=(3, 10))
+        response = post_image(UPLOAD_PICTURE_URL, jpeg_bytes)
         response.raise_for_status()
         logger.info(f"take_still stored: {response.text}")
     except Exception as ex:
@@ -530,44 +579,49 @@ def take_still():
 def poll_command_process():
     logger.info("Starting poll_command_process")
     try:
-        last_poll_time = 0.0
-        poll_interval = 1.0
         while True:
-            now = time.time()
-            if now - last_poll_time >= poll_interval:
-                poll_event()
-                last_poll_time = now
-            time.sleep(0.1)
+            started = time.monotonic()
+            poll_event()
+            time.sleep(max(0.1, poll_interval - (time.monotonic() - started)))
     except Exception as e:
         logger.error(f"Error in poll_command_process loop: {e}", exc_info=True)
 
-def frame_capture_process():
+def set_camera_fps(fps):
+    global camera_fps
+    if fps == camera_fps:
+        return
+    picam2.set_controls({"FrameRate": fps})
+    camera_fps = fps
+    logger.info("Camera set to %s frames a second", fps)
+
+def publish_frame(frame):
     global latest_jpeg, latest_frame_id
+    if show_color_legend:
+        vals = mask_values_from_center(color_center, color_tol, color_space)
+        legend = legend_block(color_space, vals, center=color_center, tol=(color_tol, color_tol, color_tol))
+        frame = overlay_legend_on_frame(frame, legend, anchor="bl")
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+    if ok:
+        with frame_ready:
+            latest_frame_id += 1
+            latest_jpeg = encoded.tobytes()
+            frame_ready.notify_all()
+
+def frame_capture_process():
+    global last_capture_ok
     logger.info("Starting frame_capture_process")
-    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
-    target_fps = 12
-    frame_interval = 1.0 / target_fps
     try:
         while True:
-            started = time.time()
+            started = time.monotonic()
+            watching = viewer_watching()
+            fps = VIEWER_FPS if watching else IDLE_FPS
+            set_camera_fps(fps)
             frame = picam2.capture_array()
-            if stream_enabled:
-
-                if show_color_legend:
-                    vals = mask_values_from_center(color_center, color_tol, color_space)
-                    legend = legend_block(color_space, vals, center=color_center, tol=(color_tol, color_tol, color_tol))
-                    frame = overlay_legend_on_frame(frame, legend, anchor="bl")
-
-                ok, encoded = cv2.imencode(".jpg", frame, encode_params)
-                if ok:
-                    jpeg_bytes = encoded.tobytes()
-                    with frame_lock:
-                        latest_frame_id += 1
-                        latest_jpeg = jpeg_bytes
-            elapsed = time.time() - started
-            remaining = frame_interval - elapsed
-            if remaining > 0:
-                time.sleep(remaining)
+            last_capture_ok = time.monotonic()
+            camera_working.set()
+            if watching or (stream_enabled and stills_waiting):
+                publish_frame(frame)
+            time.sleep(max(0.0, 1.0 / fps - (time.monotonic() - started)))
     except Exception as e:
         logger.error(f"Error in frame_capture_process loop: {e}", exc_info=True)
 
@@ -576,17 +630,19 @@ def frame_upload_process():
     last_uploaded_frame_id = 0
     try:
         while True:
-            if not stream_enabled or not viewer_active:
-                time.sleep(1)
+            if not viewer_watching():
+                # Frames made before a viewer arrives count as sent, so nobody is shown an old picture.
+                last_uploaded_frame_id = latest_frame_id
+                time.sleep(0.25)
                 continue
-            with frame_lock:
+            with frame_ready:
+                frame_ready.wait_for(lambda: latest_frame_id != last_uploaded_frame_id, timeout=0.25)
                 current_frame_id = latest_frame_id
                 jpeg_bytes = latest_jpeg
                 pan = PAN_ANGLE
                 tilt = TILT_ANGLE
                 enabled = stream_enabled
-            if jpeg_bytes is None or current_frame_id == last_uploaded_frame_id:
-                time.sleep(0.01)
+            if current_frame_id == last_uploaded_frame_id:
                 continue
             ok = upload_frame_event(jpeg_bytes=jpeg_bytes,frame_id=current_frame_id,enabled=enabled,pan=pan,tilt=tilt)
             if ok:
@@ -603,7 +659,7 @@ def connectivity_check_process():
     while True:
         try:
             # A working poll proves the link is up.
-            if time.time() - last_poll_ok < WIFI_POLL_FRESH_SECONDS or connectivity_ok():
+            if time.monotonic() - last_poll_ok < WIFI_POLL_FRESH_SECONDS or connectivity_ok():
                 consecutive_failures = 0
             else:
                 consecutive_failures += 1
@@ -616,12 +672,37 @@ def connectivity_check_process():
             logger.error(f"Unexpected error in connectivity check: {e}", exc_info=True)
         time.sleep(60)
 
+def restart_if_camera_stalled():
+    silent_seconds = time.monotonic() - last_capture_ok
+    if silent_seconds < CAMERA_STALL_SECONDS or update_running:
+        return
+    logger.critical("No camera frame for %ds. Check the ribbon cable and power supply if this repeats.", silent_seconds)
+    # A hung capture call cannot be stopped from inside; systemd starts a clean process. A manual run has nothing to restart it.
+    if DEVICE_MODE == "service":
+        os._exit(1)
+
+# Keeps the previous version as a fallback until this one has reached the server and captured a frame.
+def retire_old_versions():
+    time.sleep(15)
+    started = time.monotonic()
+    while not (server_reached.is_set() and camera_working.is_set()):
+        if time.monotonic() - started > UPDATE_PROOF_SECONDS and DEVICE_MODE == "service" and version_manager.fallback_waiting():
+            # The third exit (about 30 minutes) marks this version unhealthy and the waiting one takes over (startup_decision).
+            logger.critical("This version has not reached the server and captured a frame in %ds -- restarting", UPDATE_PROOF_SECONDS)
+            os._exit(1)
+        time.sleep(5)
+    try:
+        version_manager.cleanup_older_siblings()
+    except Exception as ex:
+        logger.error("cleanup_older_siblings failed: %s", ex)
+
 def monitor_threads(threads, targets):
     while True:
         for thread_name, thread in threads.items():
             if thread is None or not thread.is_alive():
                 logger.critical(f"Thread {thread_name} has stopped unexpectedly. Restarting...")
                 threads[thread_name] = start_thread(targets[thread_name], thread_name)
+        restart_if_camera_stalled()
         time.sleep(60)
 
 def start_thread(target_function, thread_name):
@@ -648,13 +729,7 @@ def main():
     }
     threads = {name: start_thread(fn, name) for name, fn in targets.items()}
     threading.Thread(target=monitor_threads, args=(threads, targets), daemon=True).start()
-    def _retire_old_versions():
-        time.sleep(15)
-        try:
-            version_manager.cleanup_older_siblings()
-        except Exception as ex:
-            logger.error("cleanup_older_siblings failed: %s", ex)
-    threading.Thread(target=_retire_old_versions, daemon=True).start()
+    threading.Thread(target=retire_old_versions, daemon=True).start()
     try:
         while True:
             time.sleep(60)

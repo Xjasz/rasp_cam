@@ -135,9 +135,18 @@ def startup_decision():
     return "run"
 
 
-def cleanup_older_siblings():
+def older_siblings():
     mine = version_tuple(current_version())
-    older = [s for s in scan_siblings() if s["vtuple"] < mine]
+    return [s for s in scan_siblings() if s["vtuple"] < mine]
+
+
+def fallback_waiting():
+    """True while an older version stands by to take over from this one."""
+    return any(os.path.isfile(os.path.join(s["dir"], DELAY_STARTUP_MARKER)) for s in older_siblings())
+
+
+def cleanup_older_siblings():
+    older = older_siblings()
     if not older:
         return
     logger.info("version_manager: retiring %d older sibling install(s)", len(older))

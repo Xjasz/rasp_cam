@@ -8,6 +8,21 @@ Use the normal install if you want to start the camera manually.
 
 Use the service install if you want the camera to start automatically when the Raspberry Pi boots.
 
+## What it uploads and when
+
+- **Live view:** video frames are made and sent only while someone has the camera's live page open. With no viewer the camera runs at 2 frames a second and nothing is encoded.
+- **Timeline:** one picture an hour is uploaded even when nobody is watching. It is on by default. The owner can turn it off or clear the pictures on the camera's Timeline page. Each upload removes pictures older than 24 hours.
+- **Take Picture:** one picture each time a viewer presses the button.
+- **Polling:** the camera asks the server for viewers and commands every 3 seconds, and every second while someone is watching.
+
+## How it recovers by itself
+
+These apply to the service install:
+
+- **Frozen camera:** if the camera gives no frame for 60 seconds, the program exits and systemd starts it again.
+- **Failed update:** the previous version stays installed until the new one has reached the server and captured a frame. If that never happens, the previous version takes over after about 30 minutes.
+- **During an update:** the live view pauses while the new version installs.
+
 ## Step-by-step manual install
 
 ```bash
@@ -65,7 +80,12 @@ helpers/
   rasp_servo.py
   update_runner.py
   version_manager.py
+tests/
+  test_cam_main.py
+  test_update_runner.py
 ```
+
+Run the tests from the repo folder: `python -m unittest tests.test_cam_main tests.test_update_runner`
 
 ## Device key
 
