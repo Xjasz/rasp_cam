@@ -1,3 +1,4 @@
+import math
 import os
 import random
 import sys
@@ -215,6 +216,51 @@ def set_center():
     except Exception:
         logger.exception("Servo set center failed")
 
+# Yes / No gestures: two full swings each side of the saved center, then back to it; one at a time, in its own thread.
+GESTURE_SWING_DEGREES = 45
+GESTURE_SECONDS = 1.8
+GESTURE_STEP_SECONDS = 0.02
+gesture_thread = None
+
+def run_gesture(label, port):
+    global PAN_ANGLE, TILT_ANGLE
+    center = rasp_servokit.center[port]
+    steps = int(GESTURE_SECONDS / GESTURE_STEP_SECONDS)
+    try:
+        for i in range(1, steps + 1):
+            if shutdown_event.is_set():
+                break
+            with servo_lock:
+                rasp_servokit.setAngle(port, center + GESTURE_SWING_DEGREES * math.sin(4 * math.pi * i / steps))
+            time.sleep(GESTURE_STEP_SECONDS)
+        with servo_lock:
+            rasp_servokit.setAngle(port, center)
+        if port == 0:
+            PAN_ANGLE = center
+        else:
+            TILT_ANGLE = center
+        logger.info("Manual: %s gesture done.", label)
+    except Exception:
+        logger.exception("Servo %s gesture failed", label)
+
+def start_gesture(label, port):
+    global gesture_thread
+    if rasp_servokit is None:
+        logger.info("Manual: %s ignored. Servo unavailable.", label)
+        return
+    if gesture_thread is not None and gesture_thread.is_alive():
+        logger.info("Manual: %s ignored. A gesture is still running.", label)
+        return
+    gesture_thread = threading.Thread(target=run_gesture, args=(label, port), daemon=True)
+    gesture_thread.start()
+
+# Port 0 tilts (Up / Down) and port 1 pans (Left / Right): YES nods, NO shakes.
+def nod_yes():
+    start_gesture("YES", 0)
+
+def shake_no():
+    start_gesture("NO", 1)
+
 def toggle_stream():
     global stream_enabled
     stream_enabled = not stream_enabled
@@ -336,6 +382,8 @@ def execute_command(command):
         "reset": reset_servos,
         "center": reset_servos,
         "set_center": set_center,
+        "yes": nod_yes,
+        "no": shake_no,
         "snap": take_still,
         "reboot": reboot_device,
     }

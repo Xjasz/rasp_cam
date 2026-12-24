@@ -193,6 +193,65 @@ class PollTests(CamTestCase):
         self.assertEqual([c.args[0] for c in execute.call_args_list], ["r", "w"])
 
 
+class FakeServo:
+    def __init__(self):
+        self.center = {0: 135, 1: 110}
+        self.angles = {0: [], 1: []}
+
+    def setAngle(self, port, angle):
+        self.angles[port].append(angle)
+
+
+class GestureTests(CamTestCase):
+    def setUp(self):
+        super().setUp()
+        self.servo = FakeServo()
+        self.set(rasp_servokit=self.servo, gesture_thread=None, PAN_ANGLE=100, TILT_ANGLE=100)
+
+    def gesture(self, command):
+        with patch.object(cam_main.time, "sleep"):
+            cam_main.execute_command(command)
+            cam_main.gesture_thread.join(5)
+
+    def swings(self, port):
+        signs = [a > self.servo.center[port] for a in self.servo.angles[port] if abs(a - self.servo.center[port]) > 1e-6]
+        return [s for i, s in enumerate(signs) if i == 0 or s != signs[i - 1]]
+
+    def test_yes_nods_twice_over_the_full_swing_and_ends_at_center(self):
+        self.gesture("yes")
+        angles = self.servo.angles[0]
+        self.assertEqual(self.servo.angles[1], [])
+        self.assertEqual(len(angles), int(cam_main.GESTURE_SECONDS / cam_main.GESTURE_STEP_SECONDS) + 1)
+        self.assertGreater(max(angles), 135 + cam_main.GESTURE_SWING_DEGREES - 1)
+        self.assertLess(min(angles), 135 - cam_main.GESTURE_SWING_DEGREES + 1)
+        self.assertEqual(self.swings(0), [True, False, True, False])
+        self.assertEqual((angles[-1], cam_main.PAN_ANGLE), (135, 135))
+
+    def test_no_shakes_the_pan_servo_twice_and_ends_at_center(self):
+        self.gesture("no")
+        self.assertEqual(self.servo.angles[0], [])
+        self.assertEqual(self.swings(1), [True, False, True, False])
+        self.assertEqual((self.servo.angles[1][-1], cam_main.TILT_ANGLE), (110, 110))
+
+    def test_a_second_gesture_is_ignored_while_one_runs(self):
+        hold = threading.Event()
+        with patch.object(cam_main.time, "sleep", lambda seconds: hold.wait(5)):
+            cam_main.execute_command("yes")
+            first = cam_main.gesture_thread
+            cam_main.execute_command("no")
+            self.assertIs(cam_main.gesture_thread, first)
+            hold.set()
+            first.join(5)
+        self.assertEqual(self.servo.angles[1], [])
+        self.assertEqual(self.servo.angles[0][-1], 135)
+
+    def test_without_a_servo_nothing_runs(self):
+        self.set(rasp_servokit=None)
+        cam_main.execute_command("yes")
+        cam_main.execute_command("no")
+        self.assertIsNone(cam_main.gesture_thread)
+
+
 class RecoveryTests(CamTestCase):
     def setUp(self):
         super().setUp()
